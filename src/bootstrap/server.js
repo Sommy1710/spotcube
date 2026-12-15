@@ -9,6 +9,8 @@ import { getSecondsFromNow } from '../lib/util.js';
 import express from 'express';
 import {createServer} from 'http';
 import {authRouter} from '../modules/auth/api.js';
+import { adminRouter } from '../modules/admin/admin.routes.js';
+import {aboutSpotRouter} from "../modules/aboutSpot/aboutSpot.routes.js";
 import { spotOwnerRouter } from '../modules/spotOwner/spotOwner.routes.js';
 import {spotPostRouter} from '../modules/spotPost/spotPost.routes.js';
 import {favouritesRouter} from '../modules/favourites/favourites.routes.js';
@@ -209,6 +211,8 @@ app.get('/health', (req, res) => {
 
 //app.use('/api/email', emailRoutes);
 app.use('/api/auth', authRouter);
+app.use('/api/admin', adminRouter);
+app.use("/api/aboutSpot", aboutSpotRouter);
 app.use('/api/spotOwner', spotOwnerRouter);
 app.use('/api/spotPost', spotPostRouter);
 app.use('/api/favourites', favouritesRouter);
