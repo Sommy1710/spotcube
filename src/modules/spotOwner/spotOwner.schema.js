@@ -149,6 +149,16 @@ location: { type: String, required: true },
         default: 'spotOwner',
         immutable: true
     },
+
+    currentLocation: {
+        type: {type: String, enum: ["Point"]},
+        coordinates: {type: [Number], default: undefined},
+    },
+    currentLocationName: {type: String},
+    locationAccuracy: {type: Number},
+    locationUpdatedAt: {type: Date},
+
+    
     emailVerificationCode: String,
     emailCodeExpiry: Date,
 

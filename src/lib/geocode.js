@@ -133,3 +133,310 @@ export const geocodeAddress = async ({ location, state, country = "Nigeria" }) =
 
   return null; // nothing found, even at country level
 };
+
+
+
+/*const PLACES_URL = "https://places.googleapis.com/v1/places:searchText";
+
+// Rough box around Nigeria
+const NIGERIA_BOUNDS = {
+    rectangle: {
+        low: { latitude: 4.2, longitude: 2.6 },
+        high: { latitude: 13.9, longitude: 14.7 },
+    },
+};
+
+export const resolveGeoLocation = async ({ location, lat, lng }) => {
+    // A pin always wins and makes no Google request
+    if (lat !== undefined && lng !== undefined) {
+        return {
+            geoLocation: { type: "Point", coordinates: [lng, lat] },
+            geoMessage: "Geolocation set from map pin.",
+        };
+    }
+
+    const apiKey = process.env.GOOGLE_MAPS_API_KEY;
+
+    if (!apiKey) {
+        console.error("GOOGLE_MAPS_API_KEY is not set");
+        return {
+            geoLocation: null,
+            geoMessage: "Geocoding is not configured.",
+        };
+    }
+
+    try {
+        const { data } = await axios.post(
+            PLACES_URL,
+            {
+                textQuery: location,
+                regionCode: "NG",
+                locationRestriction: NIGERIA_BOUNDS,
+                pageSize: 1,
+            },
+            {
+                headers: {
+                    "Content-Type": "application/json",
+                    "X-Goog-Api-Key": apiKey,
+                    "X-Goog-FieldMask":
+                        "places.displayName,places.formattedAddress,places.location",
+                },
+                timeout: 8000,
+            }
+        );
+
+        const place = data?.places?.[0];
+
+        if (!place?.location) {
+            return {
+                geoLocation: null,
+                geoMessage: "Location not found on Google. Please drop a pin on the map.",
+            };
+        }
+
+        return {
+            geoLocation: {
+                type: "Point",
+                coordinates: [place.location.longitude, place.location.latitude],
+            },
+            geoMessage: `Matched: ${place.displayName?.text}, ${place.formattedAddress}`,
+        };
+    } catch (error) {
+        console.error(
+            "Google geocoding error:",
+            error.response?.status,
+            error.response?.data?.error?.message || error.message
+        );
+        return {
+            geoLocation: null,
+            geoMessage: "Geocoding service failed. Please drop a pin on the map.",
+        };
+    }
+};
+
+const PLACES_BASE = "https://places.googleapis.com/v1";
+
+export const getPlaceSuggestions = async (input, sessionToken) => {
+    const { data } = await axios.post(
+        `${PLACES_BASE}/places:autocomplete`,
+        {
+            input,
+            includedRegionCodes: ["ng"],
+            ...(sessionToken && { sessionToken }),
+        },
+        {
+            headers: { "X-Goog-Api-Key": process.env.GOOGLE_MAPS_API_KEY },
+            timeout: 8000,
+        }
+    );
+
+    return (data.suggestions || [])
+        .filter((s) => s.placePrediction)
+        .map(({ placePrediction: p }) => ({
+            placeId: p.placeId,
+            text: p.text.text,
+        }));
+};
+
+export const getPlaceDetails = async (placeId, sessionToken) => {
+    const { data } = await axios.get(
+        `${PLACES_BASE}/places/${encodeURIComponent(placeId)}`,
+        {
+            params: sessionToken ? { sessionToken } : {},
+            headers: {
+                "X-Goog-Api-Key": process.env.GOOGLE_MAPS_API_KEY,
+                "X-Goog-FieldMask": "location,formattedAddress",
+            },
+            timeout: 8000,
+        }
+    );
+
+    return {
+        address: data.formattedAddress,
+        lat: data.location.latitude,
+        lng: data.location.longitude,
+    };
+};*/
+
+
+
+
+const PLACES_BASE = "https://places.googleapis.com/v1";
+const PLACES_URL = `${PLACES_BASE}/places:searchText`;
+const GEOCODE_URL = "https://maps.googleapis.com/maps/api/geocode/json";
+
+// Rough box around Nigeria
+const NIGERIA_BOUNDS = {
+    rectangle: {
+        low: { latitude: 4.2, longitude: 2.6 },
+        high: { latitude: 13.9, longitude: 14.7 },
+    },
+};
+
+// Finds a name for a pin: the nearest named place first, then the street address
+const reverseGeocode = async (lat, lng, apiKey) => {
+    try {
+        const { data } = await axios.post(
+            `${PLACES_BASE}/places:searchNearby`,
+            {
+                locationRestriction: {
+                    circle: { center: { latitude: lat, longitude: lng }, radius: 50 },
+                },
+                rankPreference: "DISTANCE",
+                maxResultCount: 1,
+            },
+            {
+                headers: {
+                    "Content-Type": "application/json",
+                    "X-Goog-Api-Key": apiKey,
+                    "X-Goog-FieldMask": "places.displayName",
+                },
+                timeout: 8000,
+            }
+        );
+
+        const name = data?.places?.[0]?.displayName?.text;
+        if (name) return name;
+    } catch (error) {
+        console.error(
+            "Nearby search error:",
+            error.response?.data?.error?.message || error.message
+        );
+    }
+
+    try {
+        const { data } = await axios.get(GEOCODE_URL, {
+            params: { latlng: `${lat},${lng}`, key: apiKey },
+            timeout: 8000,
+        });
+
+        if (data.status !== "OK") {
+            console.error("Reverse geocode error:", data.status, data.error_message);
+            return null;
+        }
+
+        return data.results?.[0]?.formatted_address || null;
+    } catch (error) {
+        console.error("Reverse geocode error:", error.message);
+        return null;
+    }
+};
+
+export const resolveGeoLocation = async ({ location, lat, lng }) => {
+    const apiKey = process.env.GOOGLE_MAPS_API_KEY;
+
+    // A pin always wins for the coordinates; Google only supplies its name
+    if (lat !== undefined && lng !== undefined) {
+        const placeName = apiKey ? await reverseGeocode(lat, lng, apiKey) : null;
+
+        return {
+            geoLocation: { type: "Point", coordinates: [lng, lat] },
+            placeName,
+            geoMessage: placeName
+                ? `Geolocation set from map pin: ${placeName}`
+                : "Geolocation set from map pin.",
+        };
+    }
+
+    if (!apiKey) {
+        console.error("GOOGLE_MAPS_API_KEY is not set");
+        return {
+            geoLocation: null,
+            placeName: null,
+            geoMessage: "Geocoding is not configured.",
+        };
+    }
+
+    try {
+        const { data } = await axios.post(
+            PLACES_URL,
+            {
+                textQuery: location,
+                regionCode: "NG",
+                locationRestriction: NIGERIA_BOUNDS,
+                pageSize: 1,
+            },
+            {
+                headers: {
+                    "Content-Type": "application/json",
+                    "X-Goog-Api-Key": apiKey,
+                    "X-Goog-FieldMask":
+                        "places.displayName,places.formattedAddress,places.location",
+                },
+                timeout: 8000,
+            }
+        );
+
+        const place = data?.places?.[0];
+
+        if (!place?.location) {
+            return {
+                geoLocation: null,
+                placeName: null,
+                geoMessage: "Location not found on Google. Please drop a pin on the map.",
+            };
+        }
+
+        return {
+            geoLocation: {
+                type: "Point",
+                coordinates: [place.location.longitude, place.location.latitude],
+            },
+            placeName: null, // typed text is kept as the location
+            geoMessage: `Matched: ${place.displayName?.text}, ${place.formattedAddress}`,
+        };
+    } catch (error) {
+        console.error(
+            "Google geocoding error:",
+            error.response?.status,
+            error.response?.data?.error?.message || error.message
+        );
+        return {
+            geoLocation: null,
+            placeName: null,
+            geoMessage: "Geocoding service failed. Please drop a pin on the map.",
+        };
+    }
+};
+
+export const getPlaceSuggestions = async (input, sessionToken) => {
+    const { data } = await axios.post(
+        `${PLACES_BASE}/places:autocomplete`,
+        {
+            input,
+            includedRegionCodes: ["ng"],
+            ...(sessionToken && { sessionToken }),
+        },
+        {
+            headers: { "X-Goog-Api-Key": process.env.GOOGLE_MAPS_API_KEY },
+            timeout: 8000,
+        }
+    );
+
+    return (data.suggestions || [])
+        .filter((s) => s.placePrediction)
+        .map(({ placePrediction: p }) => ({
+            placeId: p.placeId,
+            text: p.text.text,
+        }));
+};
+
+export const getPlaceDetails = async (placeId, sessionToken) => {
+    const { data } = await axios.get(
+        `${PLACES_BASE}/places/${encodeURIComponent(placeId)}`,
+        {
+            params: sessionToken ? { sessionToken } : {},
+            headers: {
+                "X-Goog-Api-Key": process.env.GOOGLE_MAPS_API_KEY,
+                "X-Goog-FieldMask": "location,formattedAddress",
+            },
+            timeout: 8000,
+        }
+    );
+
+    return {
+        address: data.formattedAddress,
+        lat: data.location.latitude,
+        lng: data.location.longitude,
+    };
+};

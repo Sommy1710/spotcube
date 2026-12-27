@@ -12,6 +12,8 @@ import {sendEmail} from '../../lib/emailService.js';
 import { deleteUserById } from './user.service.js';
 import config from '../../config/app.config.js';
 import { UnauthorizedError, NotFoundError, UnauthenticatedError } from '../../lib/error-definitions.js';
+import {updateUserLocationRequest} from "./user-location.request.js";
+import {resolveGeoLocation} from "../../lib/geocode.js";
 import crypto from 'crypto';
 
 
@@ -56,6 +58,39 @@ export const createUserAccount = asyncHandler(async (req, res) => {
         );
     }
 
+    // lat and lng are not saved as separate fields
+    const { lat, lng, location, ...fields } = value;
+
+    // check the referral code before any paid or slow work
+    let referrer = null;
+    let referrerModel = null;
+
+    if (fields.referralCode) {
+        const [spotOwnerReferrer, userReferrer] = await Promise.all([
+            SpotOwner.findOne({ referralCode: fields.referralCode }),
+            User.findOne({ referralCode: fields.referralCode }),
+        ]);
+
+        if (spotOwnerReferrer) {
+            referrer = spotOwnerReferrer;
+            referrerModel = 'SpotOwner';
+        } else if (userReferrer) {
+            referrer = userReferrer;
+            referrerModel = 'User';
+        } else {
+            throw new ValidationError('Invalid referral code');
+        }
+    }
+
+    // pin: exact coordinates plus Google's name for that spot
+    // no pin: Google looks up the typed location
+    const { geoLocation, geoMessage, placeName } = await resolveGeoLocation({
+        location,
+        lat,
+        lng,
+    });
+
+    // Upload profile photo
     let profilePhotoUrl = '';
 
     if (req.file) {
@@ -75,58 +110,41 @@ export const createUserAccount = asyncHandler(async (req, res) => {
     const otpExpiry = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
     const referralCode = await generateUniqueReferralCode();
 
-    let referrer = null;
-    let referrerModel = null;
-
-    if (value.referralCode) {
-        const [spotOwnerReferrer, userReferrer] = await Promise.all([
-            SpotOwner.findOne({referralCode: value.referralCode}),
-            User.findOne({referralCode: value.referralCode}),
-        ]);
-
-        if (spotOwnerReferrer) {
-            referrer = spotOwnerReferrer;
-            referrerModel = 'SpotOwner';
-        } else if (userReferrer) {
-            referrer = userReferrer;
-            referrerModel = "User";
-        } else {
-            throw new ValidationError("Invalid referral code");
-        }
-    }
-
-  
     const userData = {
-        ...value,
+        ...fields,
+        // pin name first, then typed text, then raw coordinates as a last resort
+        location: placeName || location || `${lat}, ${lng}`,
+        ...(geoLocation && { geoLocation }),
         profilePhoto: profilePhotoUrl,
         referralCode,
-        referredBy: referrer ? {id: referrer._id, model: referrerModel,} : undefined,
+        referredBy: referrer
+            ? {
+                  id: referrer._id,
+                  model: referrerModel,
+              }
+            : undefined,
         emailVerificationCode: otpCode,
         emailCodeExpiry: otpExpiry,
         isEmailVerified: false,
     };
 
-
     await authService.registerUser(userData);
 
-    /*await referrer.updateOne({
-      $inc: {spotPoints: 1}
-    });*/
     if (referrer !== null) {
-    await referrer.updateOne({
-        $inc: { spotPoints: 1 }
-    });
-}
+        await referrer.updateOne({
+            $inc: { spotPoints: 1 },
+        });
+    }
 
     try {
         await sendEmail({
-            to: value.email,
+            to: fields.email,
             subject: 'Your verification code',
             html: `
                 <p>Thank you for registering!</p>
                 <p>Your verification code is: <strong>${otpCode}</strong></p>
                 <p>This code expires in 10 minutes.</p>
-            `
+            `,
         });
         console.log('OTP email sent successfully.');
     } catch (err) {
@@ -136,13 +154,14 @@ export const createUserAccount = asyncHandler(async (req, res) => {
     return res.status(201).json({
         message: 'User registered successfully. OTP sent to email.',
         data: {
-            email: value.email,
-            expiresAt: otpExpiry
-        }
+            email: fields.email,
+            expiresAt: otpExpiry,
+            location: userData.location,
+            geoLocation: geoLocation || null,
+            geoMessage,
+        },
     });
 });
-
-
 
 export const verifyEmailOTP = asyncHandler(async (req, res) => {
   const { email, otp } = req.body;
@@ -174,7 +193,7 @@ export const verifyEmailOTP = asyncHandler(async (req, res) => {
   return res.status(200).json({ message: 'Email verified successfully.' });
 });
 
-export const authenticateUser = asyncHandler(async (req, res) => {
+/*export const authenticateUser = asyncHandler(async (req, res) => {
   const validator = new Validator();
 
   const { value, errors } = validator.validate(
@@ -254,9 +273,9 @@ export const authenticateUser = asyncHandler(async (req, res) => {
       token
     }
   });
-});
+});*/
 //delete the bove controller when pushing 
-/*export const authenticateUser = asyncHandler(async(req, res) => {
+export const authenticateUser = asyncHandler(async(req, res) => {
   const validator = new Validator();
   const {value, errors} = validator.validate(AuthUserRequest, req.body);
   if (errors) throw new ValidationError('the request failed with the following errors', errors);
@@ -299,7 +318,7 @@ export const authenticateUser = asyncHandler(async (req, res) => {
   const token = await authService.authenticateUser(value, req);
   return res.status(200).json({success: true, message: "user successfully logged in", data: {token}});
 
-});*/
+});
 
 export const getAuthenticatedUser = asyncHandler(async(req, res) =>
 {
@@ -312,6 +331,65 @@ export const getAuthenticatedUser = asyncHandler(async(req, res) =>
         },
     });
 });
+
+export const updateMyLocation = asyncHandler(async (req, res) => {
+  const accountId = req.user?.id || req.spotOwner?.id;
+
+  if (!accountId) {
+    throw new UnauthenticatedError("Authentication required.");
+  }
+
+  // a spot owner can arrive in req.spotOwner, or in req.user with the spotOwner role
+  const isUser = Boolean(req.user?.id) && req.user.role !== "spotOwner";
+  const AccountModel = isUser ? User : SpotOwner;
+
+  const validator = new Validator();
+
+  const { errors, value } = validator.validate(
+    updateUserLocationRequest,
+    req.body
+  );
+
+  if (errors) {
+    throw new ValidationError(
+      "The request failed with the following errors.",
+      errors
+    );
+  }
+
+  const { lat, lng, accuracy } = value;
+
+  // coordinates come from the phone; google only supplies the place name
+  const { geoLocation, placeName, geoMessage } = await resolveGeoLocation({ lat, lng });
+
+  const account = await AccountModel.findByIdAndUpdate(
+    accountId,
+    {
+      $set: {
+        currentLocation: geoLocation,
+        currentLocationName: placeName || `${lat}, ${lng}`,
+        locationAccuracy: accuracy,
+        locationUpdatedAt: new Date(),
+      },
+    },
+    { new: true }
+  ).select("currentLocation currentLocationName locationAccuracy locationUpdatedAt");
+
+  if (!account) {
+    throw new NotFoundError("Account not found.");
+  }
+
+  return res.status(200).json({
+    success: true,
+    message: "Location updated successfully.",
+    data: {
+      location: account,
+      placeName,
+      geoMessage,
+    },
+  });
+});
+
 
 export const deleteUserAccount = asyncHandler(async (req, res) => {
   const { userId } = req.params;
@@ -390,14 +468,12 @@ export const deleteprofilePhoto = asyncHandler(async (req, res) => {
 });
 
 
-
-
 export const updateUserAccount = asyncHandler(async (req, res) => {
   const { userId } = req.params;
   const requester = req.user;
 
   const isAdmin = ['admin'].includes(requester.role);
-  const isSelf = requester.id === userId;
+  const isSelf = requester.id.toString() === userId;
 
   if (!isAdmin && !isSelf) {
     throw new UnauthorizedError("You are not authorized to update this account");
@@ -410,26 +486,63 @@ export const updateUserAccount = asyncHandler(async (req, res) => {
     throw new ValidationError('The request failed with the following errors', errors);
   }
 
-  const user = await User.findById(userId);
-  if (!user) {
-    return res.status(404).json({ message: "User not found." });
+  // at least one field or a new photo
+  if (Object.keys(value).length === 0 && !req.file) {
+    throw new ValidationError("Provide at least one field or a new photo to update.");
   }
 
-  // Update allowed fields
-  Object.assign(user, value);
+  const user = await User.findById(userId);
+  if (!user) {
+    throw new NotFoundError("User not found.");
+  }
 
-  // Handle profile photo update
-  if (req.file) {
-    // Delete old photo if exists
-    if (user.profilePhoto) {
-      const publicIdMatch = user.profilePhoto.match(/\/([^/]+)\.[a-z]+$/);
-      if (publicIdMatch) {
-        const publicId = publicIdMatch[1];
-        await cloudinary.uploader.destroy(publicId, { resource_type: 'image' });
-      }
+  // lat and lng are not saved as separate fields
+  const { lat, lng, location, ...fields } = value;
+
+  // usernames must stay unique
+  if (fields.username && fields.username !== user.username) {
+    const taken = await User.exists({ username: fields.username, _id: { $ne: user._id } });
+    if (taken) {
+      throw new ValidationError("That username is already taken.");
+    }
+  }
+
+  // Update simple fields
+  Object.assign(user, fields);
+
+  // Update location and coordinates only when needed
+  let geoMessage = "Geolocation was not changed.";
+
+  const hasPin = lat !== undefined;
+  const locationChanged = location !== undefined && location !== user.location;
+  const missingCoordinates = !user.geoLocation?.coordinates?.length;
+
+  if (location !== undefined) {
+    user.location = location;
+  }
+
+  if (hasPin || locationChanged || (location !== undefined && missingCoordinates)) {
+    const result = await resolveGeoLocation({
+      location: user.location,
+      lat,
+      lng,
+    });
+
+    geoMessage = result.geoMessage;
+
+    // a pin's name replaces the text, the same as in create
+    if (result.placeName) {
+      user.location = result.placeName;
     }
 
-    // Upload new photo
+    // old coordinates no longer match, so replace or remove them
+    user.geoLocation = result.geoLocation || undefined;
+  }
+
+  // Handle profile photo update: upload the new one first, then delete the old one
+  if (req.file) {
+    const oldPhoto = user.profilePhoto;
+
     const profilePhotoUrl = await new Promise((resolve, reject) => {
       const uploadStream = cloudinary.uploader.upload_stream(
         { resource_type: 'image' },
@@ -442,18 +555,39 @@ export const updateUserAccount = asyncHandler(async (req, res) => {
     });
 
     user.profilePhoto = profilePhotoUrl;
+
+    if (oldPhoto) {
+      const publicIdMatch = oldPhoto.match(/\/([^/]+)\.[a-z]+$/);
+      if (publicIdMatch) {
+        try {
+          await cloudinary.uploader.destroy(publicIdMatch[1], { resource_type: 'image' });
+        } catch (err) {
+          console.warn('Failed to delete old profile photo', err.message);
+        }
+      }
+    }
   }
 
   await user.save();
+
+  // never send secrets back to the app
+  const safeUser = user.toObject();
+  delete safeUser.password;
+  delete safeUser.emailVerificationCode;
+  delete safeUser.emailCodeExpiry;
+  delete safeUser.passwordResetCode;
+  delete safeUser.passwordResetExpiry;
 
   return res.status(200).json({
     success: true,
     message: "User updated successfully",
     data: {
-      user
-    }
+      user: safeUser,
+      geoMessage,
+    },
   });
 });
+
 
 export const forgotPassword = asyncHandler(async (req, res) => {
   const { email } = req.body;
@@ -528,49 +662,6 @@ export const resetPassword = asyncHandler(async (req, res) => {
   await user.save();
 
   return res.status(200).json({ message: 'Password reset successfully.' });
-});
-
-
-
-export const updateMyLocation = asyncHandler(async (req, res) => {
-
-  // 1. CHECK AUTHENTICATION
-  if (!req.user || !req.user.id) {
-    throw new UnauthenticatedError("user not authenticated");
-  }
-
-  // 2. JOI VALIDATION
-  const validator = new Validator();
-
-  const { errors, value } = validator.validate(
-    updateLocationRequest,
-    req.body
-  );
-
-  if (errors) {
-    throw new ValidationError(
-      "The request failed with the following errors.",
-      errors
-    );
-  }
-
-  // 3. SAVE (overwrites the previous point, no location history is kept)
-  await User.updateOne(
-    { _id: req.user.id },
-    {
-      currentLocation: {
-        type: "Point",
-        coordinates: [value.longitude, value.latitude], // longitude first
-      },
-      locationUpdatedAt: new Date(),
-    }
-  );
-
-  // 4. RESPONSE
-  return res.status(200).json({
-    success: true,
-    message: "Location updated successfully.",
-  });
 });
 
 export const becomeSpotCreator = asyncHandler(async (req, res) =>{

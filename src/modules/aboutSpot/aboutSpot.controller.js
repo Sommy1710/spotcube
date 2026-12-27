@@ -1,4 +1,4 @@
-import axios from "axios";
+import {resolveGeoLocation} from "../../lib/geocode.js";
 import mongoose from "mongoose";
 import {asyncHandler} from '../../lib/util.js';
 import {Validator} from '../../lib/validator.js';
@@ -10,8 +10,6 @@ import {v2 as cloudinary} from 'cloudinary';
 import * as aboutService from "./about.service.js";
 import { NotFoundError, UnauthenticatedError, UnauthorizedError } from '../../lib/error-definitions.js';
 import {updateAboutRequest} from "./create-about.request.js";
-
-
 
 
 export const createAboutSpot = asyncHandler(async (req, res) => {
@@ -59,7 +57,19 @@ export const createAboutSpot = asyncHandler(async (req, res) => {
         );
     }
 
-    // 5. Upload photo to Cloudinary
+    // 5. Get coordinates and a name from the pin, or coordinates from Google
+    const { lat, lng, ...fields } = value;
+
+    const { geoLocation, geoMessage, placeName } = await resolveGeoLocation({
+        location: fields.location,
+        lat,
+        lng,
+    });
+
+    // pin name first, then typed text, then raw coordinates as a last resort
+    fields.location = placeName || fields.location || `${lat}, ${lng}`;
+
+    // 6. Upload photo to Cloudinary
     const photoUrl = await new Promise((resolve, reject) => {
 
         cloudinary.uploader
@@ -81,63 +91,11 @@ export const createAboutSpot = asyncHandler(async (req, res) => {
 
     });
 
-    // 6. Geocode location string into coordinates
-    let geoLocation = null;
-
-    let geoMessage = "Geolocation found successfully.";
-
-    try {
-
-        const geoRes = await axios.get(
-            "https://nominatim.openstreetmap.org/search",
-            {
-                params: {
-                    q: value.location,
-                    format: "json",
-                    limit: 1,
-                },
-
-                headers: {
-                    "User-Agent": "Spotcube/1.0 (hometrace2@gmail.com)",
-                },
-
-                timeout: 8000, // Stop waiting after 8 seconds
-            }
-        );
-
-        if (geoRes.data && geoRes.data.length > 0) {
-
-            const { lon, lat } = geoRes.data[0];
-
-            geoLocation = {
-                type: "Point",
-                coordinates: [
-                    parseFloat(lon),
-                    parseFloat(lat),
-                ],
-            };
-
-        } else {
-
-            geoMessage =
-                "Geolocation not found. About Spot created without coordinates.";
-
-        }
-
-    } catch (error) {
-
-        console.error("Geocoding error:", error.message);
-
-        geoMessage =
-            "Failed to fetch geolocation. About Spot created without coordinates.";
-
-    }
-
     // 7. Build About Spot payload
     const aboutPayload = {
-        ...value,
+        ...fields,
         photo: photoUrl,
-        geoLocation,
+        ...(geoLocation && { geoLocation }),
     };
 
     // 8. Save About Spot
@@ -202,17 +160,13 @@ export const updateAboutSpot = asyncHandler(async (req, res) => {
     // 6. Ensure at least one field or photo is provided
     const photoFile = req.file;
 
-    const hasBodyUpdates = Object.keys(value).length > 0;
-
-    if (!hasBodyUpdates && !photoFile) {
+    if (Object.keys(value).length === 0 && !photoFile) {
         throw new ValidationError(
             "Provide at least one field or a new photo to update."
         );
     }
 
     // 7. Validate new photo if provided
-    let photoUrl = existingAbout.photo;
-
     if (photoFile) {
 
         if (!photoFile.mimetype.startsWith("image/")) {
@@ -224,9 +178,45 @@ export const updateAboutSpot = asyncHandler(async (req, res) => {
         if (photoFile.size > MAX_PHOTO_SIZE) {
             throw new ValidationError("Photo must not exceed 5MB.");
         }
+    }
 
-        // Upload new photo to Cloudinary
-        photoUrl = await new Promise((resolve, reject) => {
+    // 8. Prepare update payload
+    const { lat, lng, ...fields } = value;
+    const aboutPayload = { ...fields };
+
+    // 9. Update coordinates only when needed
+    let geoMessage = "Geolocation was not changed.";
+
+    const hasPin = lat !== undefined;
+    const needsGeocode =
+        fields.location &&
+        (fields.location !== existingAbout.location ||
+            !existingAbout.geoLocation?.coordinates?.length);
+
+    if (hasPin || needsGeocode) {
+        const result = await resolveGeoLocation({
+            location: fields.location || existingAbout.location,
+            lat,
+            lng,
+        });
+
+        geoMessage = result.geoMessage;
+
+        // a pin's name replaces the text, the same as in create
+        if (result.placeName) {
+            aboutPayload.location = result.placeName;
+        }
+
+        if (result.geoLocation) {
+            aboutPayload.geoLocation = result.geoLocation;
+        } else {
+            aboutPayload.$unset = { geoLocation: 1 }; // remove outdated coordinates
+        }
+    }
+
+    // 10. Upload new photo to Cloudinary, after everything else has passed
+    if (photoFile) {
+        aboutPayload.photo = await new Promise((resolve, reject) => {
 
             cloudinary.uploader
                 .upload_stream(
@@ -248,74 +238,13 @@ export const updateAboutSpot = asyncHandler(async (req, res) => {
         });
     }
 
-    // 8. Prepare update payload
-    const aboutPayload = {
-        ...value,
-        photo: photoUrl,
-    };
-
-    // 9. Geocode again only if location is being updated
-    let geoMessage = "Geolocation was not changed.";
-
-    if (value.location) {
-
-        try {
-
-            const geoRes = await axios.get(
-                "https://nominatim.openstreetmap.org/search",
-                {
-                    params: {
-                        q: value.location,
-                        format: "json",
-                        limit: 1,
-                    },
-
-                    headers: {
-                        "User-Agent": "Spotcube/1.0 (hometrace2@gmail.com)",
-                    },
-
-                    timeout: 8000,
-                }
-            );
-
-            if (geoRes.data && geoRes.data.length > 0) {
-
-                const { lon, lat } = geoRes.data[0];
-
-                aboutPayload.geoLocation = {
-                    type: "Point",
-                    coordinates: [
-                        parseFloat(lon),
-                        parseFloat(lat),
-                    ],
-                };
-
-                geoMessage = "Geolocation updated successfully.";
-
-            } else {
-
-                geoMessage =
-                    "Geolocation not found. Previous coordinates were retained.";
-
-            }
-
-        } catch (error) {
-
-            console.error("Geocoding error:", error.message);
-
-            geoMessage =
-                "Failed to fetch geolocation. Previous coordinates were retained.";
-
-        }
-    }
-
-    // 10. Update About Spot
+    // 11. Update About Spot
     const updatedAbout = await aboutService.updateAboutSpot(
         aboutId,
         aboutPayload
     );
 
-    // 11. Send response
+    // 12. Send response
     return res.status(200).json({
         success: true,
         message: "About Spot updated successfully.",

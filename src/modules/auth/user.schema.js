@@ -114,8 +114,12 @@ const UserSchema = new Schema({
     },
     coordinates: {
         type: [Number],
+        default: undefined
     },
   },
+  currentLocationName: { type: String },
+  locationAccuracy: { type: Number },
+  locationUpdatedAt: { type: Date },
 
   locationUpdatedAt: Date,
   

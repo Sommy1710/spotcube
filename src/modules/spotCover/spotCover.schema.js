@@ -1,5 +1,12 @@
 import mongoose, {model, Schema} from "mongoose";
 
+const DeliveryItemSchema = new Schema({
+  name: { type: String, required: true, trim: true, maxlength: 100 },
+  price: { type: Number, required: true, min: 0 }, // in naira
+});
+
+export const DeliveryItem = model('DeliveryItem', DeliveryItemSchema);
+
 const SpotCoverSchema = new Schema(
     {
         //the spot owner this cover belongs to (one cover per spot owner)
@@ -62,6 +69,12 @@ const SpotCoverSchema = new Schema(
             type: Number,
             default: 0,
         },
+        offersDelivery: {
+            type: Boolean,
+            default: false,
+        },
+
+        deliveryItems: { type: [DeliveryItemSchema], default: [] },
     },
     {
         timestamps: true,

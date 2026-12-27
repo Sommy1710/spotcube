@@ -15,7 +15,7 @@ import {User} from "../auth/user.schema.js";
 import { ProfileView } from './spotOwner.schema.js';
 import { createNotification } from './../notifications/notification.service.js';
 import axios from "axios"; // for geocoding API calls
-import {geocodeAddress} from "../../lib/geocode.js";
+import {resolveGeoLocation} from "../../lib/geocode.js";
 
 
 
@@ -50,138 +50,6 @@ const generateUniqueReferralCode = async () => {
     return code;
 };
 
-
-/*export const createSpotOwnerAccount = asyncHandler(async (req, res) => {
-    const validator = new Validator();
-    const { value, errors } = validator.validate(CreateSpotOwnerRequest, req.body);
-
-    if (errors) {
-        throw new ValidationError(
-            'The request failed with the following errors',
-            errors
-        );
-    }
-
-    // Upload profile photo
-    let profilePhotoUrl = '';
-
-    if (req.file) {
-        profilePhotoUrl = await new Promise((resolve, reject) => {
-            const uploadStream = cloudinary.uploader.upload_stream(
-                { resource_type: 'image' },
-                (error, result) => {
-                    if (error) return reject(new Error('Image upload failed'));
-                    resolve(result.secure_url);
-                }
-            );
-            uploadStream.end(req.file.buffer);
-        });
-    }
-
-    // Geocode location string → coordinates (registration never fails because of this)
-    let geoLocation;
-    let geoMessage = 'Geolocation found successfully.';
-    try {
-        const geoRes = await axios.get('https://nominatim.openstreetmap.org/search', {
-            params: {
-                q: value.location,
-                format: 'json',
-                limit: 1,
-            },
-            headers: {
-                'User-Agent': 'SpotCube/1.0 (spotcube1@gmail.com)',
-            },
-            timeout: 8000,
-        });
-
-        if (geoRes.data && geoRes.data.length > 0) {
-            const { lon, lat } = geoRes.data[0];
-            geoLocation = {
-                type: 'Point',
-                coordinates: [parseFloat(lon), parseFloat(lat)], // [longitude, latitude]
-            };
-        } else {
-            geoMessage = 'Geolocation not found, account created without coordinates.';
-        }
-    } catch (err) {
-        console.error('Geocoding error:', err.message);
-        geoMessage = 'Failed to fetch geolocation, account created without coordinates.';
-    }
-
-    const otpCode = generateOTP();
-    const otpExpiry = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
-    const referralCode = await generateUniqueReferralCode();
-
-    let referrer = null;
-    let referrerModel = null;
-
-    if (value.referralCode) {
-        const [spotOwnerReferrer, userReferrer] = await Promise.all([
-            SpotOwner.findOne({ referralCode: value.referralCode }),
-            User.findOne({ referralCode: value.referralCode }),
-        ]);
-
-        if (spotOwnerReferrer) {
-            referrer = spotOwnerReferrer;
-            referrerModel = 'SpotOwner';
-        } else if (userReferrer) {
-            referrer = userReferrer;
-            referrerModel = 'User';
-        } else {
-            throw new ValidationError('Invalid referral code');
-        }
-    }
-
-    const spotOwnerData = {
-        ...value,
-        profilePhoto: profilePhotoUrl,
-        geoLocation, // undefined when not found, so the field is simply not saved
-        referralCode,
-        referredBy: referrer
-            ? {
-                  id: referrer._id,
-                  model: referrerModel,
-              }
-            : undefined,
-        emailVerificationCode: otpCode,
-        emailCodeExpiry: otpExpiry,
-        isEmailVerified: false,
-    };
-
-    await authService.registerSpotOwner(spotOwnerData);
-
-    if (referrer !== null) {
-        await referrer.updateOne({
-            $inc: { spotPoints: 1 },
-        });
-    }
-
-    try {
-        await sendEmail({
-            to: value.email,
-            subject: 'Your verification code',
-            html: `
-                <p>Thank you for registering!</p>
-                <p>Your verification code is: <strong>${otpCode}</strong></p>
-                <p>This code expires in 10 minutes.</p>
-            `,
-        });
-        console.log('OTP email sent successfully.');
-    } catch (err) {
-        console.warn('Failed to send OTP email', err.message);
-    }
-
-    return res.status(201).json({
-        message: 'Spot Owner registered successfully. OTP sent to email.',
-        data: {
-            email: value.email,
-            expiresAt: otpExpiry,
-            geoLocation: geoLocation || null,
-            geoMessage,
-        },
-    });
-});*/
-
 export const createSpotOwnerAccount = asyncHandler(async (req, res) => {
     const validator = new Validator();
     const { value, errors } = validator.validate(CreateSpotOwnerRequest, req.body);
@@ -193,6 +61,38 @@ export const createSpotOwnerAccount = asyncHandler(async (req, res) => {
         );
     }
 
+    // lat and lng are not saved as separate fields
+    const { lat, lng, location, ...fields } = value;
+
+    // check the referral code before any paid or slow work
+    let referrer = null;
+    let referrerModel = null;
+
+    if (fields.referralCode) {
+        const [spotOwnerReferrer, userReferrer] = await Promise.all([
+            SpotOwner.findOne({ referralCode: fields.referralCode }),
+            User.findOne({ referralCode: fields.referralCode }),
+        ]);
+
+        if (spotOwnerReferrer) {
+            referrer = spotOwnerReferrer;
+            referrerModel = 'SpotOwner';
+        } else if (userReferrer) {
+            referrer = userReferrer;
+            referrerModel = 'User';
+        } else {
+            throw new ValidationError('Invalid referral code');
+        }
+    }
+
+    // pin: exact coordinates plus Google's name for that spot
+    // no pin: Google looks up the typed location
+    const { geoLocation, geoMessage, placeName } = await resolveGeoLocation({
+        location,
+        lat,
+        lng,
+    });
+
     // Upload profile photo
     let profilePhotoUrl = '';
 
@@ -209,54 +109,16 @@ export const createSpotOwnerAccount = asyncHandler(async (req, res) => {
         });
     }
 
-        // Geocode: exact address first, then nearest area, then state
-    const geo = await geocodeAddress({
-        location: value.location,
-        state: value.state,
-        country: value.country,
-    });
-
-    const geoMessages = {
-        address: 'Exact address found.',
-        area: 'Exact address not found, using the nearest known area.',
-        city: 'Address not found, using the city/town location.',
-        state: 'Address not found, using the state location.',
-        country: 'Address not found, using the country location.',
-    };
-    const geoMessage = geo
-        ? geoMessages[geo.geoPrecision]
-        : 'Geolocation not found, account created without coordinates.';
-
     const otpCode = generateOTP();
     const otpExpiry = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
     const referralCode = await generateUniqueReferralCode();
 
-    let referrer = null;
-    let referrerModel = null;
-
-    if (value.referralCode) {
-        const [spotOwnerReferrer, userReferrer] = await Promise.all([
-            SpotOwner.findOne({ referralCode: value.referralCode }),
-            User.findOne({ referralCode: value.referralCode }),
-        ]);
-
-        if (spotOwnerReferrer) {
-            referrer = spotOwnerReferrer;
-            referrerModel = 'SpotOwner';
-        } else if (userReferrer) {
-            referrer = userReferrer;
-            referrerModel = 'User';
-        } else {
-            throw new ValidationError('Invalid referral code');
-        }
-    }
-
     const spotOwnerData = {
-        ...value,
+        ...fields,
+        // pin name first, then typed text, then raw coordinates as a last resort
+        location: placeName || location || `${lat}, ${lng}`,
+        ...(geoLocation && { geoLocation }),
         profilePhoto: profilePhotoUrl,
-        geoLocation: geo?.geoLocation, // undefined when not found, so the field is simply not saved
-        geoPrecision: geo?.geoPrecision,
-        city: geo?.city,
         referralCode,
         referredBy: referrer
             ? {
@@ -279,7 +141,7 @@ export const createSpotOwnerAccount = asyncHandler(async (req, res) => {
 
     try {
         await sendEmail({
-            to: value.email,
+            to: fields.email,
             subject: 'Your verification code',
             html: `
                 <p>Thank you for registering!</p>
@@ -295,10 +157,10 @@ export const createSpotOwnerAccount = asyncHandler(async (req, res) => {
     return res.status(201).json({
         message: 'Spot Owner registered successfully. OTP sent to email.',
         data: {
-            email: value.email,
+            email: fields.email,
             expiresAt: otpExpiry,
-            geoLocation: geo?.geoLocation || null,
-            geoPrecision: geo?.geoPrecision || null,
+            location: spotOwnerData.location,
+            geoLocation: geoLocation || null,
             geoMessage,
         },
     });
@@ -335,7 +197,7 @@ export const verifyEmailOTP = asyncHandler(async (req, res) => {
   return res.status(200).json({ message: 'Email verified successfully.' });
 });
 
-export const authenticateSpotOwner = asyncHandler(async (req, res) => {
+/*export const authenticateSpotOwner = asyncHandler(async (req, res) => {
   const validator = new Validator();
 
   const { value, errors } = validator.validate(
@@ -433,9 +295,9 @@ export const authenticateSpotOwner = asyncHandler(async (req, res) => {
       token
     }
   });
-});
+});*/
 // delete the above when pushing 
-/*export const authenticateSpotOwner = asyncHandler(async (req, res) => {
+export const authenticateSpotOwner = asyncHandler(async (req, res) => {
   const validator = new Validator();
 
   const { value, errors } = validator.validate(
@@ -521,7 +383,7 @@ export const authenticateSpotOwner = asyncHandler(async (req, res) => {
       token
     }
   });
-});*/
+});
 
 export const getAuthenticatedSpotOwner = asyncHandler(async(req, res) =>
 {
@@ -613,7 +475,6 @@ export const updateSpotOwnerAccount = asyncHandler(async (req, res) => {
   const { spotOwnerId } = req.params;
   const requester = req.spotOwner;
 
-  //const isAdmin = ['admin'].includes(requester.role);
   const isSelf = requester.id.toString() === spotOwnerId;
 
   if (!isSelf) {
@@ -627,26 +488,57 @@ export const updateSpotOwnerAccount = asyncHandler(async (req, res) => {
     throw new ValidationError('The request failed with the following errors', errors);
   }
 
-  const spotOwner = await SpotOwner.findById(spotOwnerId);
-  if (!spotOwner) {
-    return res.status(404).json({ message: "SpotOwner not found." });
+  // at least one field or a new photo
+  if (Object.keys(value).length === 0 && !req.file) {
+    throw new ValidationError("Provide at least one field or a new photo to update.");
   }
 
-  // Update allowed fields
-  Object.assign(spotOwner, value);
+  const spotOwner = await SpotOwner.findById(spotOwnerId);
+  if (!spotOwner) {
+    throw new NotFoundError("SpotOwner not found.");
+  }
 
-  // Handle profile photo update
-  if (req.file) {
-    // Delete old photo if exists
-    if (spotOwner.profilePhoto) {
-      const publicIdMatch = spotOwner.profilePhoto.match(/\/([^/]+)\.[a-z]+$/);
-      if (publicIdMatch) {
-        const publicId = publicIdMatch[1];
-        await cloudinary.uploader.destroy(publicId, { resource_type: 'image' });
-      }
+  // lat and lng are not saved as separate fields
+  const { lat, lng, location, ...fields } = value;
+
+  // Update simple fields
+  Object.assign(spotOwner, fields);
+
+  // Update location and coordinates only when needed
+  let geoMessage = "Geolocation was not changed.";
+
+  const hasPin = lat !== undefined;
+  const locationChanged = location !== undefined && location !== spotOwner.location;
+  const missingCoordinates = !spotOwner.geoLocation?.coordinates?.length;
+
+  if (location !== undefined) {
+    spotOwner.location = location;
+  }
+
+  if (hasPin || locationChanged || (location !== undefined && missingCoordinates)) {
+    const result = await resolveGeoLocation({
+      location: spotOwner.location,
+      lat,
+      lng,
+    });
+
+    geoMessage = result.geoMessage;
+
+    // a pin's name replaces the text, the same as in create
+    if (result.placeName) {
+      spotOwner.location = result.placeName;
     }
 
-    // Upload new photo
+    // old coordinates no longer match, so replace or remove them
+    spotOwner.geoLocation = result.geoLocation || undefined;
+    spotOwner.geoPrecision = undefined;
+    spotOwner.city = undefined;
+  }
+
+  // Handle profile photo update: upload the new one first, then delete the old one
+  if (req.file) {
+    const oldPhoto = spotOwner.profilePhoto;
+
     const profilePhotoUrl = await new Promise((resolve, reject) => {
       const uploadStream = cloudinary.uploader.upload_stream(
         { resource_type: 'image' },
@@ -659,6 +551,17 @@ export const updateSpotOwnerAccount = asyncHandler(async (req, res) => {
     });
 
     spotOwner.profilePhoto = profilePhotoUrl;
+
+    if (oldPhoto) {
+      const publicIdMatch = oldPhoto.match(/\/([^/]+)\.[a-z]+$/);
+      if (publicIdMatch) {
+        try {
+          await cloudinary.uploader.destroy(publicIdMatch[1], { resource_type: 'image' });
+        } catch (err) {
+          console.warn('Failed to delete old profile photo', err.message);
+        }
+      }
+    }
   }
 
   await spotOwner.save();
@@ -667,8 +570,9 @@ export const updateSpotOwnerAccount = asyncHandler(async (req, res) => {
     success: true,
     message: "SpotOwner updated successfully",
     data: {
-      spotOwner
-    }
+      spotOwner,
+      geoMessage,
+    },
   });
 });
 
