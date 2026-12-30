@@ -65,3 +65,22 @@ export const updateDeliveryItemRequest = Joi.object({
   name: Joi.string().trim().max(100),
   price: Joi.number().positive().precision(2),
 }).or("name", "price"); // at least one must be sent
+
+
+export const MAX_ITEM_QUANTITY = 50;
+
+const objectId = Joi.string().hex().length(24);
+
+export const addToCartRequest = Joi.object({
+  coverId: objectId.required(),
+  items: Joi.array()
+    .items(
+      Joi.object({
+        itemId: objectId.required(),
+        quantity: Joi.number().integer().min(1).max(MAX_ITEM_QUANTITY).default(1),
+      })
+    )
+    .min(1)
+    .max(50)
+    .required(),
+});

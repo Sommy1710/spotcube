@@ -16,6 +16,13 @@ import {
   getDeliveryItems,
   updateDeliveryItem,
   deleteDeliveryItem,
+  addToCart,
+  removeFromCart,
+  getCart,
+  clearCart,
+  increaseItemQuantity,
+  decreaseItemQuantity,
+  checkout
 } from "./spotCover.controller.js";
 
 const router = Router();
@@ -43,5 +50,13 @@ router.patch("/update-delivery", spotOwnerMiddleware, toggleOnAndOffDelivery);
 router.patch("/delivery-items/:itemId", spotOwnerMiddleware, updateDeliveryItem);
 router.delete("/delivery-items/:itemId", spotOwnerMiddleware, deleteDeliveryItem);
 router.get("/delivery-items/:coverId", dualAuthMiddleware, getDeliveryItems);
+router.post("/add-to-cart", dualAuthMiddleware, addToCart);
+router.delete("/remove-from-cart/:itemId", dualAuthMiddleware, removeFromCart);
+router.get("/cart", dualAuthMiddleware, getCart);
+router.delete("/clear-cart", dualAuthMiddleware, clearCart);
+router.patch("/increase-item-quantity/:itemId", dualAuthMiddleware, increaseItemQuantity);
+router.patch("/decrease-item-quantity/:itemId", dualAuthMiddleware, decreaseItemQuantity);
+router.get("/checkout", dualAuthMiddleware, checkout);
+
 
 export const spotCoverRouter = router;

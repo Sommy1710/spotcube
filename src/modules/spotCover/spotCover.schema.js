@@ -89,3 +89,27 @@ SpotCoverSchema.index({
 SpotCoverSchema.index({ geoLocation: "2dsphere" });
 
 export const SpotCover = model('SpotCover', SpotCoverSchema);
+
+const cartItemSchema = new Schema(
+  {
+    // the _id of an item inside SpotCover.deliveryItems
+    itemId: { type: Schema.Types.ObjectId, required: true },
+    quantity: { type: Number, required: true, min: 1 },
+  },
+  { _id: false }
+);
+
+const cartSchema = new Schema(
+  {
+    // one cart per user
+    user: { type: Schema.Types.ObjectId, ref: "User", required: true, unique: true },
+    // a cart only holds food from one spot at a time
+    spotCover: { type: Schema.Types.ObjectId, ref: "SpotCover", required: true },
+    items: [cartItemSchema],
+  },
+  // makes save() fail if the cart changed since it was read
+  { timestamps: true, optimisticConcurrency: true }
+);
+
+// no price is stored here on purpose: it is read from the spot's menu every time
+export const Cart = model("Cart", cartSchema);

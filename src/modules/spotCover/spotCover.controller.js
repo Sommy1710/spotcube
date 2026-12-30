@@ -3,8 +3,8 @@ import {v2 as cloudinary} from "cloudinary";
 import { asyncHandler } from './../../lib/util.js';
 import {ConflictError, NotFoundError, UnauthenticatedError, UnauthorizedError, ValidationError} from "../../lib/error-definitions.js";
 import {Validator} from "../../lib/validator.js";
-import {SpotCover} from "./spotCover.schema.js";
-import {createSpotCoverRequest, updateSpotCoverRequest, listSpotCoversRequest, addDeliveryItemsRequest, updateDeliveryItemRequest} from "./spotCover.request.js";
+import {SpotCover, Cart} from "./spotCover.schema.js";
+import {createSpotCoverRequest, updateSpotCoverRequest, listSpotCoversRequest, addDeliveryItemsRequest, updateDeliveryItemRequest, addToCartRequest, MAX_ITEM_QUANTITY} from "./spotCover.request.js";
 import {SpotOwner, Follow} from "../spotOwner/spotOwner.schema.js";
 import {User} from "../auth/user.schema.js";
 import {resolveGeoLocation} from "../../lib/geocode.js";
@@ -932,6 +932,312 @@ export const getDeliveryItems = asyncHandler(async (req, res) => {
     data: {
       username: cover.username,
       items: cover.deliveryItems || [],
+    },
+  });
+});
+
+const requireUser = (req) => {
+  if (!req.user || !req.user.id) {
+    throw new UnauthenticatedError("user not authenticated");
+  }
+  return req.user.id;
+};
+
+const emptyCart = () => ({
+  spot: null,
+  items: [],
+  totalQuantity: 0,
+  totalPrice: 0,
+  canCheckout: false,
+});
+
+// joins the cart with the spot's current menu and works out the totals
+const buildCartSummary = async (cart) => {
+  if (!cart || cart.items.length === 0) return emptyCart();
+
+  const cover = await SpotCover.findById(cart.spotCover)
+    .select("username offersDelivery deliveryItems")
+    .lean();
+
+  const menu = new Map(
+    (cover?.deliveryItems || []).map((item) => [String(item._id), item])
+  );
+
+  let totalKobo = 0; // add in kobo to avoid decimal rounding errors
+  let totalQuantity = 0;
+
+  const items = cart.items.map(({ itemId, quantity }) => {
+    const menuItem = menu.get(String(itemId));
+
+    // the spot owner deleted this item after it was added
+    if (!menuItem) {
+      return { itemId, quantity, available: false, subtotal: 0 };
+    }
+
+    const subtotalKobo = Math.round(menuItem.price * 100) * quantity;
+    totalKobo += subtotalKobo;
+    totalQuantity += quantity;
+
+    return {
+      itemId,
+      name: menuItem.name,
+      price: menuItem.price,
+      quantity,
+      available: true,
+      subtotal: subtotalKobo / 100,
+    };
+  });
+
+  return {
+    spot: cover ? { coverId: cover._id, username: cover.username } : null,
+    items,
+    totalQuantity,
+    totalPrice: totalKobo / 100,
+    canCheckout: Boolean(cover?.offersDelivery) && items.every((i) => i.available),
+  };
+};
+
+// add one or many items; items already in the cart get their quantity increased
+export const addToCart = asyncHandler(async (req, res) => {
+  const userId = requireUser(req);
+
+  const validator = new Validator();
+  const { errors, value } = validator.validate(addToCartRequest, req.body);
+
+  if (errors) {
+    throw new ValidationError("the request failed with the following errors.", errors);
+  }
+
+  const { coverId, items } = value;
+
+  const cover = await SpotCover.findOne({ _id: coverId, offersDelivery: true })
+    .select("deliveryItems")
+    .lean();
+
+  if (!cover) {
+    throw new NotFoundError("This spot does not offer delivery.");
+  }
+
+  // check every item first, so it is all added or nothing is
+  const menuIds = new Set(cover.deliveryItems.map((item) => String(item._id)));
+
+  if (items.some(({ itemId }) => !menuIds.has(itemId.toLowerCase()))) {
+    throw new NotFoundError("One or more items are not available from this spot.");
+  }
+
+  let cart = await Cart.findOne({ user: userId });
+
+  if (!cart) {
+    cart = new Cart({ user: userId, spotCover: coverId, items: [] });
+  } else if (!cart.spotCover.equals(coverId)) {
+    throw new ValidationError(
+      "Your cart has items from another spot. Clear it before adding from this one."
+    );
+  }
+
+  // this also handles the same item appearing twice in one request
+  for (const { itemId, quantity } of items) {
+    const line = cart.items.find((i) => i.itemId.equals(itemId));
+    const newQuantity = (line?.quantity || 0) + quantity;
+
+    if (newQuantity > MAX_ITEM_QUANTITY) {
+      throw new ValidationError(`You can order at most ${MAX_ITEM_QUANTITY} of one item.`);
+    }
+
+    if (line) line.quantity = newQuantity;
+    else cart.items.push({ itemId, quantity });
+  }
+
+  await cart.save();
+
+  return res.status(200).json({
+    success: true,
+    message: "Items added to cart.",
+    data: { cart: await buildCartSummary(cart) },
+  });
+});
+
+// remove an item completely, or send ?quantity=1 to only reduce it
+export const removeFromCart = asyncHandler(async (req, res) => {
+  const userId = requireUser(req);
+  const { itemId } = req.params;
+
+  if (!mongoose.isValidObjectId(itemId)) {
+    throw new ValidationError("Invalid item id.");
+  }
+
+  let quantity = null;
+
+  if (req.query.quantity !== undefined) {
+    quantity = Number(req.query.quantity);
+
+    if (!Number.isInteger(quantity) || quantity < 1) {
+      throw new ValidationError("Quantity must be a whole number of 1 or more.");
+    }
+  }
+
+  const cart = await Cart.findOne({ user: userId });
+  const line = cart?.items.find((i) => i.itemId.equals(itemId));
+
+  if (!line) {
+    throw new NotFoundError("That item is not in your cart.");
+  }
+
+  if (quantity !== null && quantity < line.quantity) {
+    line.quantity -= quantity;
+  } else {
+    cart.items = cart.items.filter((i) => !i.itemId.equals(itemId));
+  }
+
+  // delete an empty cart so the user can order from another spot
+  if (cart.items.length === 0) await cart.deleteOne();
+  else await cart.save();
+
+  return res.status(200).json({
+    success: true,
+    message: "Cart updated.",
+    data: { cart: await buildCartSummary(cart) },
+  });
+});
+
+// see the cart and the total price
+export const getCart = asyncHandler(async (req, res) => {
+  const userId = requireUser(req);
+  const cart = await Cart.findOne({ user: userId });
+
+  return res.status(200).json({
+    success: true,
+    data: { cart: await buildCartSummary(cart) },
+  });
+});
+
+// empty the whole cart
+export const clearCart = asyncHandler(async (req, res) => {
+  const userId = requireUser(req);
+  await Cart.deleteOne({ user: userId });
+
+  return res.status(200).json({
+    success: true,
+    message: "Cart cleared.",
+    data: { cart: emptyCart() },
+  });
+});
+
+// finds the user's cart and one item inside it
+const findCartLine = async (req) => {
+  const userId = requireUser(req);
+  const { itemId } = req.params;
+
+  if (!mongoose.isValidObjectId(itemId)) {
+    throw new ValidationError("Invalid item id.");
+  }
+
+  const cart = await Cart.findOne({ user: userId });
+  const line = cart?.items.find((i) => i.itemId.equals(itemId));
+
+  if (!line) {
+    throw new NotFoundError("That item is not in your cart.");
+  }
+
+  return { cart, line, itemId };
+};
+
+// saves the cart, or deletes it if nothing is left
+const saveOrDeleteCart = async (cart) => {
+  if (cart.items.length === 0) await cart.deleteOne();
+  else await cart.save();
+};
+
+// add one more of an item already in the cart
+export const increaseItemQuantity = asyncHandler(async (req, res) => {
+  const { cart, line, itemId } = await findCartLine(req);
+
+  if (line.quantity >= MAX_ITEM_QUANTITY) {
+    throw new ValidationError(`You can order at most ${MAX_ITEM_QUANTITY} of one item.`);
+  }
+
+  // the spot may have removed the item or turned delivery off since it was added
+  const stillAvailable = await SpotCover.exists({
+    _id: cart.spotCover,
+    offersDelivery: true,
+    "deliveryItems._id": itemId,
+  });
+
+  if (!stillAvailable) {
+    throw new NotFoundError("This item is no longer available for delivery.");
+  }
+
+  line.quantity += 1;
+  await cart.save();
+
+  return res.status(200).json({
+    success: true,
+    message: "Quantity increased.",
+    data: { cart: await buildCartSummary(cart) },
+  });
+});
+
+// take one away; the item leaves the cart when it reaches zero
+export const decreaseItemQuantity = asyncHandler(async (req, res) => {
+  const { cart, line, itemId } = await findCartLine(req);
+
+  if (line.quantity > 1) {
+    line.quantity -= 1;
+  } else {
+    cart.items = cart.items.filter((i) => !i.itemId.equals(itemId));
+  }
+
+  await saveOrDeleteCart(cart);
+
+  return res.status(200).json({
+    success: true,
+    message: "Quantity decreased.",
+    data: { cart: await buildCartSummary(cart) },
+  });
+});
+
+const nairaFormatter = new Intl.NumberFormat("en-NG", {
+  style: "currency",
+  currency: "NGN",
+});
+
+const formatNaira = (amount) => nairaFormatter.format(amount);
+
+// review the order and the amount to pay
+export const checkout = asyncHandler(async (req, res) => {
+  const userId = requireUser(req);
+  const cart = await Cart.findOne({ user: userId });
+  const summary = await buildCartSummary(cart);
+
+  if (summary.items.length === 0) {
+    throw new ValidationError("Your cart is empty.");
+  }
+
+  if (summary.items.some((item) => !item.available)) {
+    throw new ValidationError(
+      "Some items in your cart are no longer available. Remove them to continue."
+    );
+  }
+
+  if (!summary.canCheckout) {
+    throw new ValidationError("This spot is not offering delivery right now.");
+  }
+
+  return res.status(200).json({
+    success: true,
+    data: {
+      spot: summary.spot,
+      items: summary.items.map((item) => ({
+        itemId: item.itemId,
+        name: item.name,
+        quantity: item.quantity,
+        price: formatNaira(item.price),
+        subtotal: formatNaira(item.subtotal),
+      })),
+      totalQuantity: summary.totalQuantity,
+      currency: "NGN",
+      totalAmount: summary.totalPrice,
+      formattedTotal: formatNaira(summary.totalPrice),
     },
   });
 });

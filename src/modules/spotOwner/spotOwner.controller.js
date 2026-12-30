@@ -297,6 +297,7 @@ export const verifyEmailOTP = asyncHandler(async (req, res) => {
   });
 });*/
 // delete the above when pushing 
+// 
 export const authenticateSpotOwner = asyncHandler(async (req, res) => {
   const validator = new Validator();
 
